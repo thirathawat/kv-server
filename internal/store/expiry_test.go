@@ -13,9 +13,11 @@ type testClock struct {
 	now time.Time
 }
 
-func newTestStore() (*Store, *testClock) {
+func newTestStore(t *testing.T) (*Store, *testClock) {
+	t.Helper()
 	clock := &testClock{now: time.UnixMilli(1_800_000_000_000)}
-	s := New()
+	s := openStore(t, t.TempDir())
+	t.Cleanup(func() { closeStore(t, s) })
 	s.now = func() time.Time { return clock.now }
 	return s, clock
 }
@@ -31,15 +33,22 @@ func mustSet(t *testing.T, s *Store, key, value string, options SetOptions) {
 	}
 }
 
+func mustSetMany(t *testing.T, s *Store, pairs []Pair) {
+	t.Helper()
+	if err := s.SetMany(pairs); err != nil {
+		t.Fatalf("SetMany() error = %v", err)
+	}
+}
+
 func TestExpiredKeyIsMissing(t *testing.T) {
 	const ttl = 1500
 	uses := map[string]func(s *Store) bool{ // Each reports whether the key exists.
 		"Get":     func(s *Store) bool { _, ok := s.Get("k"); return ok },
 		"GetMany": func(s *Store) bool { return s.GetMany([]string{"k"})[0].Found },
 		"Count":   func(s *Store) bool { return s.Count([]string{"k"}) == 1 },
-		"Delete":  func(s *Store) bool { return s.Delete([]string{"k"}) == 1 },
+		"Delete":  func(s *Store) bool { deleted, err := s.Delete([]string{"k"}); return deleted == 1 && err == nil },
 		"TTL":     func(s *Store) bool { _, ok := s.TTL("k"); return ok },
-		"Persist": func(s *Store) bool { return s.Persist("k") },
+		"Persist": func(s *Store) bool { ok, err := s.Persist("k"); return ok && err == nil },
 		"Expire":  func(s *Store) bool { ok, err := s.Expire("k", 1); return ok && err == nil },
 		"Set": func(s *Store) bool {
 			ok, err := s.Set("k", "", SetOptions{Condition: IfPresent})
@@ -54,7 +63,7 @@ func TestExpiredKeyIsMissing(t *testing.T) {
 				elapsed time.Duration
 				want    bool
 			}{{(ttl - 1) * time.Millisecond, true}, {ttl * time.Millisecond, false}} {
-				s, clock := newTestStore()
+				s, clock := newTestStore(t)
 				mustSet(t, s, "k", "41", SetOptions{TTLMillis: ttl})
 				clock.advance(tt.elapsed)
 				if got := exists(s); got != tt.want {
@@ -66,7 +75,7 @@ func TestExpiredKeyIsMissing(t *testing.T) {
 }
 
 func TestTTL(t *testing.T) {
-	s, clock := newTestStore()
+	s, clock := newTestStore(t)
 	if _, ok := s.TTL("k"); ok {
 		t.Error("TTL() of a missing key = true, want false")
 	}
@@ -87,24 +96,24 @@ func TestTTL(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("Increment()", 3800)
-	if !s.Persist("k") {
-		t.Error("Persist() = false, want true")
+	if ok, err := s.Persist("k"); !ok || err != nil {
+		t.Errorf("Persist() = %t, %v, want true", ok, err)
 	}
 	check("Persist()", NoExpiry)
-	if s.Persist("k") {
-		t.Error("Persist() of a key without a TTL = true, want false")
+	if ok, err := s.Persist("k"); ok || err != nil {
+		t.Errorf("Persist() of a key without a TTL = %t, %v, want false", ok, err)
 	}
 	mustSet(t, s, "k", "1", SetOptions{TTLMillis: 100})
 	check("Set() with a TTL", 100)
 	mustSet(t, s, "k", "1", SetOptions{})
 	check("Set() without a TTL again", NoExpiry)
 	mustSet(t, s, "k", "1", SetOptions{TTLMillis: 100})
-	s.SetMany([]Pair{{"k", "2"}})
+	mustSetMany(t, s, []Pair{{"k", "2"}})
 	check("SetMany()", NoExpiry)
 }
 
 func TestTTLOfKeyThatExpiresDuringCall(t *testing.T) {
-	s, clock := newTestStore()
+	s, clock := newTestStore(t)
 	mustSet(t, s, "k", "v", SetOptions{TTLMillis: 1})
 	s.now = func() time.Time {
 		defer clock.advance(2 * time.Millisecond)
@@ -116,7 +125,7 @@ func TestTTLOfKeyThatExpiresDuringCall(t *testing.T) {
 }
 
 func TestKeyDoesNotExpireDuringCall(t *testing.T) {
-	s, clock := newTestStore()
+	s, clock := newTestStore(t)
 	mustSet(t, s, "k", "v", SetOptions{TTLMillis: 1})
 	s.now = func() time.Time {
 		defer clock.advance(time.Millisecond)
@@ -130,7 +139,7 @@ func TestKeyDoesNotExpireDuringCall(t *testing.T) {
 
 func TestExpireWithoutTimeLeftDeletesKey(t *testing.T) {
 	for _, ttl := range []int64{0, -1, math.MinInt64} {
-		s, _ := newTestStore()
+		s, _ := newTestStore(t)
 		mustSet(t, s, "k", "v", SetOptions{})
 		if ok, err := s.Expire("k", ttl); !ok || err != nil {
 			t.Errorf("Expire(%d) = %t, %v, want true", ttl, ok, err)
@@ -142,7 +151,7 @@ func TestExpireWithoutTimeLeftDeletesKey(t *testing.T) {
 }
 
 func TestInvalidTTLLeavesKeyUnchanged(t *testing.T) {
-	s, _ := newTestStore()
+	s, _ := newTestStore(t)
 	mustSet(t, s, "k", "v", SetOptions{})
 	for _, ttl := range []int64{math.MaxInt64, -1} {
 		if ok, err := s.Set("k", "new", SetOptions{TTLMillis: ttl}); ok || !errors.Is(err, ErrInvalidTTL) {
@@ -163,14 +172,16 @@ func TestInvalidTTLLeavesKeyUnchanged(t *testing.T) {
 }
 
 func TestRemoveExpiredContinuesAfterDelete(t *testing.T) {
-	s, _ := newTestStore()
+	s, _ := newTestStore(t)
 	var keys []string
 	for i := range 20 {
 		keys = append(keys, fmt.Sprint("k", i))
 		mustSet(t, s, keys[i], "", SetOptions{})
 	}
 	s.removeExpired(5)
-	s.Delete(keys[2:])
+	if _, err := s.Delete(keys[2:]); err != nil {
+		t.Fatal(err)
+	}
 	s.removeExpired(5)
 	if got := s.Len(); got != 2 {
 		t.Errorf("Len() = %d, want 2", got)
@@ -178,7 +189,7 @@ func TestRemoveExpiredContinuesAfterDelete(t *testing.T) {
 }
 
 func TestRemoveExpiredFreesUnusedKeys(t *testing.T) {
-	s, clock := newTestStore()
+	s, clock := newTestStore(t)
 	for i := range 100 {
 		mustSet(t, s, fmt.Sprint("expires", i), "", SetOptions{TTLMillis: 1000})
 		mustSet(t, s, fmt.Sprint("stays", i), "", SetOptions{})

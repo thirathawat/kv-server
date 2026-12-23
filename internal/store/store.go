@@ -3,26 +3,42 @@ package store
 
 import (
 	"errors"
+	"fmt"
+	"log/slog"
 	"math"
 	"strconv"
 	"sync"
 	"time"
+
+	"github.com/thirathawat/kv-server/internal/journal"
 )
 
-// Errors that a value or an argument can cause.
+// Errors that the methods of Store return.
 var (
+	// ErrNotSaved means that the change isn't visible to clients, but might be on
+	// disk and return after a restart. No later change succeeds.
+	ErrNotSaved   = errors.New("can't save to disk, so the server is stopping")
 	ErrNotInteger = errors.New("value is not an integer or out of range")
 	ErrOverflow   = errors.New("increment or decrement would overflow")
 	ErrInvalidTTL = errors.New("invalid time to live")
 )
 
-// Store maps keys to values. Its methods are atomic and safe for concurrent use.
-// A key whose time to live (TTL) has passed counts as missing.
+// Store maps keys to values and saves every change to disk. Its methods are atomic
+// and safe for concurrent use. A key whose time to live (TTL) has passed counts as
+// missing. If a change can't be saved, the method returns ErrNotSaved.
 type Store struct {
-	now func() time.Time
+	now    func() time.Time
+	policy journal.SyncPolicy
+	// syncJournal is a field so that tests can make it fail.
+	syncJournal func() error
+	// failed closes when failure is set.
+	failed chan struct{}
 
-	mu    sync.Mutex
-	items map[string]*item
+	mu      sync.Mutex
+	journal *journal.Journal
+	// failure is the reason that changes can't be saved anymore.
+	failure error
+	items   map[string]*item
 	// order has every item, for traversals that release the lock between their
 	// steps. They go from the end to the start. A removed item's place goes to the
 	// last item, which a traversal has either visited or still finds there.
@@ -40,16 +56,32 @@ type item struct {
 }
 
 // never is the expiresAt of a key that doesn't expire. Otherwise, expiresAt is a
-// Unix time in milliseconds.
+// Unix time in milliseconds. Journals on disk have this number.
 const never = math.MaxInt64
 
 func (i *item) expired(now int64) bool {
 	return i.expiresAt <= now
 }
 
-// New returns an empty store.
-func New() *Store {
-	return &Store{now: time.Now, items: make(map[string]*item)}
+// Open returns a store with the data in dir, which it creates if needed. It fails if
+// the data is damaged or in use. While the store is open, Maintain must run.
+func Open(dir string, policy journal.SyncPolicy, logger *slog.Logger) (*Store, error) {
+	s := &Store{now: time.Now, policy: policy, failed: make(chan struct{}), items: make(map[string]*item)}
+	var err error
+	s.journal, err = journal.Open(dir, policy, logger, s.replay)
+	if err != nil {
+		return nil, err
+	}
+	s.syncJournal = s.journal.Sync
+	return s, nil
+}
+
+// Close saves the data and closes the store. If a change couldn't be saved since Open,
+// it returns the reason. Don't use the store afterwards.
+func (s *Store) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return errors.Join(s.failure, s.journal.Close())
 }
 
 // Get returns the value of key, and reports whether the key exists.
@@ -120,7 +152,9 @@ func (s *Store) Set(key, value string, options SetOptions) (bool, error) {
 	if options.Condition == IfMissing && exists || options.Condition == IfPresent && !exists {
 		return false, nil
 	}
-	s.put(key, value, expiresAt)
+	if err := s.commit(journal.Change{Kind: journal.Set, Key: key, Value: value, ExpiresAt: expiresAt}); err != nil {
+		return false, err
+	}
 	return true, nil
 }
 
@@ -130,27 +164,33 @@ type Pair struct {
 }
 
 // SetMany sets all pairs without a TTL. If a key repeats, its last value wins.
-func (s *Store) SetMany(pairs []Pair) {
+func (s *Store) SetMany(pairs []Pair) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, pair := range pairs {
-		s.put(pair.Key, pair.Value, never)
+	changes := make([]journal.Change, len(pairs))
+	for i, pair := range pairs {
+		changes[i] = journal.Change{Kind: journal.Set, Key: pair.Key, Value: pair.Value, ExpiresAt: never}
 	}
+	return s.commit(changes...)
 }
 
 // Delete removes keys and returns how many of them existed.
-func (s *Store) Delete(keys []string) int {
+func (s *Store) Delete(keys []string) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now().UnixMilli()
-	deleted := 0
+	var changes []journal.Change
+	deleted := make(map[string]struct{})
 	for _, key := range keys {
-		if found := s.find(key, now); found != nil {
-			s.remove(found)
-			deleted++
+		if _, repeated := deleted[key]; !repeated && s.find(key, now) != nil {
+			deleted[key] = struct{}{}
+			changes = append(changes, journal.Change{Kind: journal.Delete, Key: key})
 		}
 	}
-	return deleted
+	if err := s.commit(changes...); err != nil {
+		return 0, err
+	}
+	return len(changes), nil
 }
 
 // Count returns how many of keys exist. It counts a repeated key each time.
@@ -188,7 +228,9 @@ func (s *Store) Increment(key string, delta int64) (int64, error) {
 		return 0, ErrOverflow
 	}
 	number += delta
-	s.put(key, strconv.FormatInt(number, 10), expiresAt)
+	if err := s.commit(journal.Change{Kind: journal.Set, Key: key, Value: strconv.FormatInt(number, 10), ExpiresAt: expiresAt}); err != nil {
+		return 0, err
+	}
 	return number, nil
 }
 
@@ -199,36 +241,36 @@ func (s *Store) Expire(key string, ttlMillis int64) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now().UnixMilli()
-	var expiresAt int64
+	change := journal.Change{Kind: journal.Delete, Key: key}
 	if ttlMillis > 0 {
-		var err error
-		if expiresAt, err = expiryAfter(now, ttlMillis); err != nil {
+		expiresAt, err := expiryAfter(now, ttlMillis)
+		if err != nil {
 			return false, err
 		}
+		change = journal.Change{Kind: journal.SetExpiry, Key: key, ExpiresAt: expiresAt}
 	}
-	found := s.find(key, now)
-	if found == nil {
+	if s.find(key, now) == nil {
 		return false, nil
 	}
-	if ttlMillis <= 0 {
-		s.remove(found)
-		return true, nil
+	if err := s.commit(change); err != nil {
+		return false, err
 	}
-	found.expiresAt = expiresAt
 	return true, nil
 }
 
 // Persist removes the TTL of key, and reports whether the key had one.
-func (s *Store) Persist(key string) bool {
+func (s *Store) Persist(key string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now().UnixMilli()
 	found := s.find(key, now)
 	if found == nil || found.expiresAt == never {
-		return false
+		return false, nil
 	}
-	found.expiresAt = never
-	return true
+	if err := s.commit(journal.Change{Kind: journal.SetExpiry, Key: key, ExpiresAt: never}); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // NoExpiry is the TTL of a key that doesn't expire.
@@ -259,8 +301,8 @@ func (s *Store) Len() int {
 }
 
 // find returns the item of key, or nil if the key is missing at a Unix time in
-// milliseconds. It removes the item if it has expired. The caller holds s.mu, as for
-// all methods below.
+// milliseconds. It removes the item if it has expired. The journal doesn't need that
+// removal, because it has the expiry. The caller holds s.mu, as for all methods below.
 func (s *Store) find(key string, now int64) *item {
 	found, ok := s.items[key]
 	if !ok {
@@ -273,14 +315,59 @@ func (s *Store) find(key string, now int64) *item {
 	return found
 }
 
-func (s *Store) put(key, value string, expiresAt int64) {
-	if existing, ok := s.items[key]; ok {
-		existing.value, existing.expiresAt = value, expiresAt
-		return
+// commit saves changes and then makes them, all or none.
+func (s *Store) commit(changes ...journal.Change) error {
+	if len(changes) == 0 {
+		return nil
 	}
-	added := &item{key: key, value: value, expiresAt: expiresAt, position: len(s.order)}
-	s.items[key] = added
-	s.order = append(s.order, added)
+	if s.failure != nil {
+		return ErrNotSaved
+	}
+	if err := s.journal.Append(changes); err != nil {
+		s.fail(err)
+		return ErrNotSaved
+	}
+	for _, change := range changes {
+		s.apply(change)
+	}
+	return nil
+}
+
+// fail makes later changes fail, stops Maintain, and makes Close return err.
+func (s *Store) fail(err error) {
+	if s.failure == nil {
+		s.failure = fmt.Errorf("save changes: %w", err)
+		close(s.failed)
+	}
+}
+
+// replay makes a change from the journal. It keeps expired keys, because a later
+// change can extend their expiry.
+func (s *Store) replay(change journal.Change) error {
+	if _, ok := s.items[change.Key]; !ok && change.Kind == journal.SetExpiry {
+		return fmt.Errorf("expiry of key %q, which doesn't exist", change.Key)
+	}
+	s.apply(change)
+	return nil
+}
+
+// apply makes a change. A change of only the expiry needs an existing key.
+func (s *Store) apply(change journal.Change) {
+	existing, exists := s.items[change.Key]
+	switch {
+	case change.Kind == journal.Delete:
+		if exists {
+			s.remove(existing)
+		}
+	case change.Kind == journal.SetExpiry:
+		existing.expiresAt = change.ExpiresAt
+	case exists:
+		existing.value, existing.expiresAt = change.Value, change.ExpiresAt
+	default:
+		added := &item{key: change.Key, value: change.Value, expiresAt: change.ExpiresAt, position: len(s.order)}
+		s.items[change.Key] = added
+		s.order = append(s.order, added)
+	}
 }
 
 func (s *Store) remove(removed *item) {

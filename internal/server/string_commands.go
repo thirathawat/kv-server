@@ -85,7 +85,9 @@ func (s *session) mset(arguments []string) resp.Value {
 	for i := 0; i < len(arguments); i += 2 {
 		pairs = append(pairs, store.Pair{Key: arguments[i], Value: arguments[i+1]})
 	}
-	s.store.SetMany(pairs)
+	if err := s.store.SetMany(pairs); err != nil {
+		return failure(err)
+	}
 	return replyOK
 }
 

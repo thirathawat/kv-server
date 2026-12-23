@@ -25,7 +25,7 @@ func scanAll(s *Store, count int, pattern string, between func()) []string {
 }
 
 func TestScanReturnsEachKeyOnce(t *testing.T) {
-	s, _ := newTestStore()
+	s, _ := newTestStore(t)
 	var want []string
 	for i := range 25 {
 		key := fmt.Sprintf("key%02d", i)
@@ -45,7 +45,7 @@ func TestScanReturnsEachKeyOnce(t *testing.T) {
 }
 
 func TestScanOfEmptyStoreEnds(t *testing.T) {
-	s, _ := newTestStore()
+	s, _ := newTestStore(t)
 	for _, cursor := range []uint64{0, 5, math.MaxUint64} {
 		if next, keys := s.Scan(cursor, 10, "*"); next != 0 || len(keys) != 0 {
 			t.Errorf("Scan(%d) = %d, %q, want 0 and no keys", cursor, next, keys)
@@ -56,7 +56,7 @@ func TestScanOfEmptyStoreEnds(t *testing.T) {
 func TestScanReturnsKeysThatExistThroughout(t *testing.T) {
 	for seed := range uint64(50) {
 		random := rand.New(rand.NewPCG(seed, 0))
-		s, clock := newTestStore()
+		s, clock := newTestStore(t)
 		var stable []string
 		for i := range 200 {
 			key := fmt.Sprint("stable", i)
@@ -67,7 +67,9 @@ func TestScanReturnsKeysThatExistThroughout(t *testing.T) {
 		got := scanAll(s, 10, "stable*", func() {
 			clock.advance(time.Millisecond)
 			s.removeExpired(random.IntN(50))
-			s.Delete([]string{fmt.Sprint("removed", random.IntN(200))})
+			if _, err := s.Delete([]string{fmt.Sprint("removed", random.IntN(200))}); err != nil {
+				t.Fatal(err)
+			}
 			mustSet(t, s, fmt.Sprint("added", random.IntN(50)), "", SetOptions{})
 			mustSet(t, s, stable[random.IntN(len(stable))], "changed", SetOptions{})
 		})

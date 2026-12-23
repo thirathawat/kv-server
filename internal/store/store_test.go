@@ -10,7 +10,7 @@ import (
 )
 
 func TestGetReturnsLatestValue(t *testing.T) {
-	s := New()
+	s, _ := newTestStore(t)
 	if got, ok := s.Get("k"); ok {
 		t.Errorf(`Get("k") of an empty store = %q, true, want no value`, got)
 	}
@@ -38,7 +38,7 @@ func TestSetCondition(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			s := New()
+			s, _ := newTestStore(t)
 			if tt.exists {
 				mustSet(t, s, "k", "old", SetOptions{})
 			}
@@ -58,8 +58,8 @@ func TestSetCondition(t *testing.T) {
 }
 
 func TestSetManyKeepsLastValueOfRepeatedKey(t *testing.T) {
-	s := New()
-	s.SetMany([]Pair{{"a", "1"}, {"b", "2"}, {"a", "3"}})
+	s, _ := newTestStore(t)
+	mustSetMany(t, s, []Pair{{"a", "1"}, {"b", "2"}, {"a", "3"}})
 	want := []Lookup{{Value: "3", Found: true}, {}, {Value: "2", Found: true}}
 	if got := s.GetMany([]string{"a", "missing", "b"}); !slices.Equal(got, want) {
 		t.Errorf("GetMany() = %v, want %v", got, want)
@@ -67,13 +67,13 @@ func TestSetManyKeepsLastValueOfRepeatedKey(t *testing.T) {
 }
 
 func TestDeleteAndCount(t *testing.T) {
-	s := New()
-	s.SetMany([]Pair{{"a", ""}, {"b", ""}, {"c", ""}})
+	s, _ := newTestStore(t)
+	mustSetMany(t, s, []Pair{{"a", ""}, {"b", ""}, {"c", ""}})
 	if got := s.Count([]string{"a", "a", "missing", "b"}); got != 3 {
 		t.Errorf("Count() = %d, want 3, with the repeated key counted twice", got)
 	}
-	if got := s.Delete([]string{"a", "a", "missing", "b"}); got != 2 {
-		t.Errorf("Delete() = %d, want 2", got)
+	if got, err := s.Delete([]string{"a", "a", "missing", "b"}); got != 2 || err != nil {
+		t.Errorf("Delete() = %d, %v, want 2", got, err)
 	}
 	if got := s.Len(); got != 1 {
 		t.Errorf("Len() after Delete() = %d, want 1", got)
@@ -102,7 +102,7 @@ func TestIncrement(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			s := New()
+			s, _ := newTestStore(t)
 			wantValue := strconv.FormatInt(tt.want, 10)
 			if tt.value != "" {
 				mustSet(t, s, "k", tt.value, SetOptions{})
@@ -123,7 +123,7 @@ func TestIncrement(t *testing.T) {
 
 func TestIncrementIsAtomic(t *testing.T) {
 	const writers, increments = 8, 500
-	s := New()
+	s, _ := newTestStore(t)
 	var wg sync.WaitGroup
 	for range writers {
 		wg.Go(func() {

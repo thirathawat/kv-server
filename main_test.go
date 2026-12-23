@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -39,9 +40,13 @@ type process struct {
 }
 
 // startProcess runs the server on a free port and waits until it accepts clients.
-func startProcess(t *testing.T) *process {
+func startProcess(t *testing.T, dir string) *process {
 	t.Helper()
-	command := serverCommand("-listen", "127.0.0.1:0")
+	return start(t, serverCommand("-listen", "127.0.0.1:0", "-dir", dir))
+}
+
+func start(t *testing.T, command *exec.Cmd) *process {
+	t.Helper()
 	stderr, err := command.StderrPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -97,7 +102,7 @@ func TestServerStopsOnSignal(t *testing.T) {
 	for _, signal := range []os.Signal{syscall.SIGTERM, os.Interrupt} {
 		t.Run(signal.String(), func(t *testing.T) {
 			t.Parallel()
-			p := startProcess(t)
+			p := startProcess(t, t.TempDir())
 			if got := p.do(t, "*1\r\n$4\r\nPING\r\n"); got != "+PONG\r\n" {
 				t.Errorf("PING = %q, want +PONG", got)
 			}
@@ -113,7 +118,7 @@ func TestServerStopsOnSignal(t *testing.T) {
 
 func TestServerRemovesUnusedExpiredKeys(t *testing.T) {
 	t.Parallel()
-	p := startProcess(t)
+	p := startProcess(t, t.TempDir())
 	if got := p.do(t, "*5\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n$2\r\nPX\r\n$1\r\n1\r\n"); got != "+OK\r\n" {
 		t.Fatalf("SET = %q, want +OK", got)
 	}
@@ -127,9 +132,64 @@ func TestServerRemovesUnusedExpiredKeys(t *testing.T) {
 	}
 }
 
+func TestDataSurvivesKill(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	p := startProcess(t, dir)
+	const confirmed = 200
+	for i := 1; i <= confirmed; i++ {
+		if got, want := p.do(t, "*2\r\n$4\r\nINCR\r\n$1\r\nn\r\n"), fmt.Sprintf(":%d\r\n", i); got != want {
+			t.Fatalf("INCR = %q, want %q", got, want)
+		}
+	}
+	if err := p.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Wait(); err == nil {
+		t.Fatal("server exited with status 0 after SIGKILL")
+	}
+	p = startProcess(t, dir)
+	if got, want := p.do(t, "*2\r\n$4\r\nINCR\r\n$1\r\nn\r\n"), fmt.Sprintf(":%d\r\n", confirmed+1); got != want {
+		t.Errorf("INCR after a restart = %q, want %q", got, want)
+	}
+}
+
+func TestFailedWriteStopsServer(t *testing.T) {
+	t.Parallel()
+	command := serverCommand("-listen", "127.0.0.1:0", "-dir", t.TempDir())
+	// With a limit of at most 1,024 bytes per file, large writes fail as on a full disk.
+	command.Args = append([]string{"sh", "-c", `ulimit -f 1 && exec "$0" "$@"`}, command.Args...)
+	command.Path = "/bin/sh"
+	p := start(t, command)
+	value := strings.Repeat("x", 4096)
+	if got := p.do(t, fmt.Sprintf("*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$%d\r\n%s\r\n", len(value), value)); !strings.HasPrefix(got, "-ERR can't save") {
+		t.Errorf("SET on a full disk = %q, want an error", got)
+	}
+	timeout := time.AfterFunc(testTimeout, func() {
+		if err := p.Process.Kill(); err != nil {
+			t.Error(err)
+		}
+	})
+	defer timeout.Stop()
+	if err := p.Wait(); p.ProcessState.ExitCode() != 1 {
+		t.Errorf("server exit after a failed write = %v, want status 1", err)
+	}
+}
+
+func TestSecondServerOnSameDirectoryFails(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	startProcess(t, dir)
+	command := serverCommand("-listen", "127.0.0.1:0", "-dir", dir)
+	output, err := command.CombinedOutput()
+	if command.ProcessState.ExitCode() != 1 || !strings.Contains(string(output), "in use") {
+		t.Errorf("second server = %v, %q, want status 1 and the reason", err, output)
+	}
+}
+
 func TestInvalidArguments(t *testing.T) {
 	t.Parallel()
-	for _, arguments := range [][]string{{"-nosuch"}, {"extra"}} {
+	for _, arguments := range [][]string{{"-nosuch"}, {"extra"}, {"-sync", "sometimes"}} {
 		command := serverCommand(arguments...)
 		output, err := command.CombinedOutput()
 		if command.ProcessState.ExitCode() != 2 {
@@ -148,7 +208,9 @@ func TestHelpDescribesFlags(t *testing.T) {
 	if err != nil {
 		t.Errorf("exit = %v, want status 0", err)
 	}
-	if !strings.Contains(string(output), "-listen host:port") {
-		t.Errorf("output = %q, want the flags", output)
+	for _, want := range []string{"-listen host:port", "everysec", "always", "no"} {
+		if !strings.Contains(string(output), want) {
+			t.Errorf("output = %q, want %q", output, want)
+		}
 	}
 }

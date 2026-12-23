@@ -10,7 +10,11 @@ import (
 )
 
 func (s *session) del(keys []string) resp.Value {
-	return resp.Integer(s.store.Delete(keys))
+	deleted, err := s.store.Delete(keys)
+	if err != nil {
+		return failure(err)
+	}
+	return resp.Integer(deleted)
 }
 
 func (s *session) exists(keys []string) resp.Value {

@@ -33,7 +33,11 @@ func (s *session) setTTL(name string, arguments []string, unitMillis int64) resp
 }
 
 func (s *session) persist(arguments []string) resp.Value {
-	return boolean(s.store.Persist(arguments[0]))
+	ok, err := s.store.Persist(arguments[0])
+	if err != nil {
+		return failure(err)
+	}
+	return boolean(ok)
 }
 
 // missingKeyTTL is the reply to TTL and PTTL for a key that doesn't exist.

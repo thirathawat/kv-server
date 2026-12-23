@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thirathawat/kv-server/internal/journal"
 	"github.com/thirathawat/kv-server/internal/resp"
 	"github.com/thirathawat/kv-server/internal/store"
 )
@@ -41,6 +42,21 @@ func startStoppableServer(t *testing.T) (addr string, stop func() error) {
 	return listener.Addr().String(), serve(t, listener)
 }
 
+func openStore(t *testing.T) *store.Store {
+	t.Helper()
+	logger := slog.New(slog.DiscardHandler)
+	data, err := store.Open(t.TempDir(), journal.Never, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := data.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return data
+}
+
 func listen(t *testing.T) net.Listener {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -54,10 +70,11 @@ func listen(t *testing.T) net.Listener {
 // returns the result of Serve.
 func serve(t *testing.T, listener net.Listener) (stop func() error) {
 	t.Helper()
+	data := openStore(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	served := make(chan error, 1)
 	go func() {
-		served <- New(store.New(), slog.New(slog.DiscardHandler)).Serve(ctx, listener)
+		served <- New(data, slog.New(slog.DiscardHandler)).Serve(ctx, listener)
 		close(served)
 	}()
 	stop = func() error {
@@ -365,6 +382,27 @@ func TestServeStopsWithClientThatDoesNotRead(t *testing.T) {
 	}
 }
 
+func TestFailedSaveReplies(t *testing.T) {
+	data, err := store.Open(t.TempDir(), journal.Never, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := data.Set("k", "1", store.SetOptions{TTLMillis: 1 << 40}); err != nil {
+		t.Fatal(err)
+	}
+	if err := data.Close(); err != nil { // Makes later writes to the journal fail.
+		t.Fatal(err)
+	}
+	client := session{store: data}
+	for _, request := range [][]string{
+		{"SET", "k", "2"}, {"MSET", "k", "2"}, {"INCR", "k"}, {"EXPIRE", "k", "9"}, {"PERSIST", "k"}, {"DEL", "k"},
+	} {
+		if got := string(client.run(request).AppendTo(nil)); !strings.HasPrefix(got, "-ERR can't save") {
+			t.Errorf("reply to %q = %q, want the failure to save", request, got)
+		}
+	}
+}
+
 // unpropagatedContext is canceled, but hasn't told its dependents yet.
 type unpropagatedContext struct{ context.Context }
 
@@ -374,7 +412,7 @@ func TestServeStopsNormallyWhenListenerClosesFirst(t *testing.T) {
 	listener := listen(t)
 	listener.Close()
 	ctx := unpropagatedContext{context.Background()}
-	if err := New(store.New(), slog.New(slog.DiscardHandler)).Serve(ctx, listener); err != nil {
+	if err := New(openStore(t), slog.New(slog.DiscardHandler)).Serve(ctx, listener); err != nil {
 		t.Errorf("Serve() error = %v, want nil after the context is canceled", err)
 	}
 }

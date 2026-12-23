@@ -14,12 +14,15 @@ import (
 	"sync"
 	"syscall"
 
+	"github.com/thirathawat/kv-server/internal/journal"
 	"github.com/thirathawat/kv-server/internal/server"
 	"github.com/thirathawat/kv-server/internal/store"
 )
 
 type config struct {
-	listen string
+	listen     string
+	dir        string
+	syncPolicy journal.SyncPolicy
 }
 
 func main() {
@@ -48,6 +51,8 @@ func parseConfig(args []string, output io.Writer) (config, error) {
 	// The caller reports errors, so only a request for help prints here.
 	flags.SetOutput(io.Discard)
 	flags.StringVar(&cfg.listen, "listen", "127.0.0.1:6379", "accept clients on this `host:port`")
+	flags.StringVar(&cfg.dir, "dir", "kv-data", "keep the data in this `directory`")
+	flags.TextVar(&cfg.syncPolicy, "sync", journal.EverySecond, "`when` to flush changes to disk: everysec, always, or no")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			flags.SetOutput(output)
@@ -61,19 +66,30 @@ func parseConfig(args []string, output io.Writer) (config, error) {
 	return cfg, nil
 }
 
-// run serves clients until ctx is canceled.
+// run serves clients until ctx is canceled or the server fails.
 func run(ctx context.Context, cfg config, logger *slog.Logger) error {
-	listener, err := net.Listen("tcp", cfg.listen)
+	data, err := store.Open(cfg.dir, cfg.syncPolicy, logger)
 	if err != nil {
 		return err
 	}
-	logger.Info("accept clients", "address", listener.Addr().String())
+	listener, err := net.Listen("tcp", cfg.listen)
+	if err != nil {
+		return errors.Join(err, data.Close())
+	}
+	logger.Info("accept clients", "keys", data.Len(), "address", listener.Addr().String())
+	return errors.Join(serve(ctx, data, listener, logger), data.Close())
+}
 
-	data := store.New()
+// serve answers clients and maintains data until ctx is canceled or one of them
+// stops, and then stops both. If maintenance stops first, data.Close has the reason.
+func serve(ctx context.Context, data *store.Store, listener net.Listener, logger *slog.Logger) error {
 	ctx, cancel := context.WithCancel(ctx)
-	var background sync.WaitGroup
-	defer background.Wait()
+	var maintenance sync.WaitGroup
+	defer maintenance.Wait()
 	defer cancel()
-	background.Go(func() { data.RemoveExpiredKeys(ctx) })
+	maintenance.Go(func() {
+		defer cancel()
+		data.Maintain(ctx)
+	})
 	return server.New(data, logger).Serve(ctx, listener)
 }
