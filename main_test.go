@@ -14,10 +14,11 @@ import (
 	"time"
 )
 
-const (
-	testTimeout = 10 * time.Second
-	runServer   = "KV_SERVER_TEST_MAIN" // Environment variable that makes the test binary run as the server.
-)
+// testTimeout is only reached if something hangs, so it leaves room for slow machines.
+const testTimeout = time.Minute
+
+// runServer is the environment variable that makes the test binary run as the server.
+const runServer = "KV_SERVER_TEST_MAIN"
 
 // TestMain lets the test binary run as the server, so that tests can start and
 // signal a real process.

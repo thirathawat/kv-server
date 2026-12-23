@@ -19,7 +19,11 @@ import (
 	"github.com/thirathawat/kv-server/internal/store"
 )
 
-const testTimeout = 10 * time.Second
+// testTimeout is only reached if something hangs, so it leaves room for slow machines.
+const testTimeout = time.Minute
+
+// stopTimeout is how long the server can take to stop.
+const stopTimeout = 10 * time.Second
 
 // Error replies of more than one command.
 const (
@@ -349,7 +353,7 @@ func TestServeStopsWithConnectedClients(t *testing.T) {
 	if err := stop(); err != nil {
 		t.Errorf("Serve() error = %v, want nil after the context is canceled", err)
 	}
-	if elapsed := time.Since(started); elapsed > testTimeout/2 {
+	if elapsed := time.Since(started); elapsed > stopTimeout/2 {
 		t.Errorf("Serve() took %v to stop with an idle client", elapsed)
 	}
 	if _, err := client.replies.ReadByte(); !errors.Is(err, io.EOF) {
@@ -378,7 +382,7 @@ func TestServeStopsWithClientThatDoesNotRead(t *testing.T) {
 	}()
 	select {
 	case <-stopped:
-	case <-time.After(testTimeout):
+	case <-time.After(stopTimeout):
 		t.Fatal("Serve() waits for a client that doesn't read its reply")
 	}
 }
