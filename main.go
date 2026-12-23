@@ -23,7 +23,12 @@ type config struct {
 	listen     string
 	dir        string
 	syncPolicy journal.SyncPolicy
+	password   string // Empty if clients don't need to log in.
 }
+
+// passwordVariable is the environment variable for the password. A flag would show
+// the password to other users of the system.
+const passwordVariable = "KV_SERVER_PASSWORD"
 
 func main() {
 	cfg, err := parseConfig(os.Args[1:], os.Stderr)
@@ -44,7 +49,8 @@ func main() {
 	}
 }
 
-// parseConfig reads command-line arguments and writes the usage to output if they ask for help.
+// parseConfig reads command-line arguments and the environment. If the arguments ask
+// for help, it writes the usage to output.
 func parseConfig(args []string, output io.Writer) (config, error) {
 	var cfg config
 	flags := flag.NewFlagSet("kv-server", flag.ContinueOnError)
@@ -63,6 +69,11 @@ func parseConfig(args []string, output io.Writer) (config, error) {
 	if flags.NArg() > 0 {
 		return config{}, fmt.Errorf("unexpected argument %q", flags.Arg(0))
 	}
+	password, ok := os.LookupEnv(passwordVariable)
+	if ok && password == "" {
+		return config{}, fmt.Errorf("%s is empty: set a password, or unset the variable to let clients in without one", passwordVariable)
+	}
+	cfg.password = password
 	return cfg, nil
 }
 
@@ -77,12 +88,13 @@ func run(ctx context.Context, cfg config, logger *slog.Logger) error {
 		return errors.Join(err, data.Close())
 	}
 	logger.Info("accept clients", "keys", data.Len(), "address", listener.Addr().String())
-	return errors.Join(serve(ctx, data, listener, logger), data.Close())
+	srv := server.New(data, cfg.password, logger)
+	return errors.Join(serve(ctx, data, srv, listener), data.Close())
 }
 
 // serve answers clients and maintains data until ctx is canceled or one of them
 // stops, and then stops both. If maintenance stops first, data.Close has the reason.
-func serve(ctx context.Context, data *store.Store, listener net.Listener, logger *slog.Logger) error {
+func serve(ctx context.Context, data *store.Store, srv *server.Server, listener net.Listener) error {
 	ctx, cancel := context.WithCancel(ctx)
 	var maintenance sync.WaitGroup
 	defer maintenance.Wait()
@@ -91,5 +103,5 @@ func serve(ctx context.Context, data *store.Store, listener net.Listener, logger
 		defer cancel()
 		data.Maintain(ctx)
 	})
-	return server.New(data, logger).Serve(ctx, listener)
+	return srv.Serve(ctx, listener)
 }

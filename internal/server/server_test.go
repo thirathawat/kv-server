@@ -27,7 +27,8 @@ const (
 	syntaxError = "-ERR syntax error\r\n"
 )
 
-// startServer serves an empty store until the test ends and returns its address.
+// startServer serves an empty store without a password until the test ends and
+// returns its address.
 func startServer(t *testing.T) string {
 	t.Helper()
 	addr, _ := startStoppableServer(t)
@@ -39,7 +40,7 @@ func startServer(t *testing.T) string {
 func startStoppableServer(t *testing.T) (addr string, stop func() error) {
 	t.Helper()
 	listener := listen(t)
-	return listener.Addr().String(), serve(t, listener)
+	return listener.Addr().String(), serve(t, listener, "")
 }
 
 func openStore(t *testing.T) *store.Store {
@@ -68,13 +69,13 @@ func listen(t *testing.T) net.Listener {
 
 // serve runs a server on listener until the test ends or calls stop, which
 // returns the result of Serve.
-func serve(t *testing.T, listener net.Listener) (stop func() error) {
+func serve(t *testing.T, listener net.Listener, password string) (stop func() error) {
 	t.Helper()
 	data := openStore(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	served := make(chan error, 1)
 	go func() {
-		served <- New(data, slog.New(slog.DiscardHandler)).Serve(ctx, listener)
+		served <- New(data, password, slog.New(slog.DiscardHandler)).Serve(ctx, listener)
 		close(served)
 	}()
 	stop = func() error {
@@ -393,7 +394,7 @@ func TestFailedSaveReplies(t *testing.T) {
 	if err := data.Close(); err != nil { // Makes later writes to the journal fail.
 		t.Fatal(err)
 	}
-	client := session{store: data}
+	client := session{store: data, loggedIn: true}
 	for _, request := range [][]string{
 		{"SET", "k", "2"}, {"MSET", "k", "2"}, {"INCR", "k"}, {"EXPIRE", "k", "9"}, {"PERSIST", "k"}, {"DEL", "k"},
 	} {
@@ -412,7 +413,7 @@ func TestServeStopsNormallyWhenListenerClosesFirst(t *testing.T) {
 	listener := listen(t)
 	listener.Close()
 	ctx := unpropagatedContext{context.Background()}
-	if err := New(openStore(t), slog.New(slog.DiscardHandler)).Serve(ctx, listener); err != nil {
+	if err := New(openStore(t), "", slog.New(slog.DiscardHandler)).Serve(ctx, listener); err != nil {
 		t.Errorf("Serve() error = %v, want nil after the context is canceled", err)
 	}
 }
@@ -432,7 +433,7 @@ func (l *failingListener) Accept() (net.Conn, error) {
 
 func TestServeContinuesAfterFailedAccept(t *testing.T) {
 	listener := listen(t)
-	serve(t, &failingListener{Listener: listener, failures: 2})
+	serve(t, &failingListener{Listener: listener, failures: 2}, "")
 	if got := dial(t, listener.Addr().String()).do(t, "PING"); got != "+PONG\r\n" {
 		t.Errorf("PING = %q, want +PONG", got)
 	}
@@ -440,7 +441,7 @@ func TestServeContinuesAfterFailedAccept(t *testing.T) {
 
 func TestServeDisconnectsClientsWhenListenerCloses(t *testing.T) {
 	listener := listen(t)
-	stop := serve(t, listener)
+	stop := serve(t, listener, "")
 	client := dial(t, listener.Addr().String())
 	client.do(t, "PING")
 	listener.Close()

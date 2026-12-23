@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 
 	"github.com/thirathawat/kv-server/internal/resp"
@@ -13,7 +14,10 @@ import (
 // session is the state of one client. It's quitting after the client asks to
 // close the connection.
 type session struct {
+	id       int64
 	store    *store.Store
+	password string // Empty if clients don't need to log in.
+	loggedIn bool
 	quitting bool
 }
 
@@ -27,8 +31,13 @@ type command struct {
 // unlimited is a maximum that a request can't exceed.
 const unlimited = math.MaxInt
 
+// commandsBeforeLogin are the names of the commands that a client can use before it
+// logs in.
+var commandsBeforeLogin = []string{"auth", "hello", "quit"}
+
 // commands maps lowercase names to commands.
 var commands = map[string]command{
+	"auth":    {1, unlimited, (*session).auth},
 	"dbsize":  {0, 0, (*session).dbsize},
 	"decr":    {1, 1, (*session).decr},
 	"decrby":  {2, 2, (*session).decrby},
@@ -37,6 +46,7 @@ var commands = map[string]command{
 	"exists":  {1, unlimited, (*session).exists},
 	"expire":  {2, 2, (*session).expire},
 	"get":     {1, 1, (*session).get},
+	"hello":   {0, unlimited, (*session).hello},
 	"incr":    {1, 1, (*session).incr},
 	"incrby":  {2, 2, (*session).incrby},
 	"mget":    {1, unlimited, (*session).mget},
@@ -60,6 +70,9 @@ func (s *session) run(request []string) resp.Value {
 	}
 	if len(arguments) < command.minArguments || len(arguments) > command.maxArguments {
 		return wrongArgumentCount(name)
+	}
+	if !s.loggedIn && !slices.Contains(commandsBeforeLogin, name) {
+		return resp.Error("NOAUTH Authentication required.")
 	}
 	return command.run(s, arguments)
 }

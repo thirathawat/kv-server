@@ -26,7 +26,7 @@ func (s *Server) serveConn(ctx context.Context, conn net.Conn) error {
 	})()
 
 	stream := &replyStream{conn: conn}
-	client := &session{store: s.store}
+	client := &session{id: s.lastClientID.Add(1), store: s.store, password: s.password, loggedIn: s.password == ""}
 	err := client.answer(resp.NewReader(stream), stream)
 	err = errors.Join(err, stream.flush())
 	if ctx.Err() != nil {
@@ -39,7 +39,7 @@ func (s *Server) serveConn(ctx context.Context, conn net.Conn) error {
 // the protocol, or quits.
 func (s *session) answer(requests *resp.Reader, replies *replyStream) error {
 	for !s.quitting {
-		request, err := requests.ReadRequest()
+		request, err := requests.ReadRequest(s.limits())
 		if errors.Is(err, io.EOF) {
 			return nil
 		}
@@ -52,8 +52,24 @@ func (s *session) answer(requests *resp.Reader, replies *replyStream) error {
 		if err := replies.send(s.run(request)); err != nil {
 			return err
 		}
+		if !s.loggedIn {
+			// Clients without the password can't fill the memory with queues.
+			if err := replies.flush(); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
+}
+
+// loginLimits keep clients without the password from filling the memory.
+var loginLimits = resp.Limits{Arguments: 10, Size: 16 << 10}
+
+func (s *session) limits() resp.Limits {
+	if s.loggedIn {
+		return resp.MaxLimits
+	}
+	return loginLimits
 }
 
 // replyStream queues replies so that pipelined requests don't need a write each.

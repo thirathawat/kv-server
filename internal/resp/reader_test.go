@@ -25,7 +25,7 @@ func TestReadRequest(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := NewReader(iotest.HalfReader(strings.NewReader(tt.input))).ReadRequest()
+			got, err := NewReader(iotest.HalfReader(strings.NewReader(tt.input))).ReadRequest(MaxLimits)
 			if err != nil {
 				t.Fatalf("ReadRequest() error = %v", err)
 			}
@@ -39,7 +39,7 @@ func TestReadRequest(t *testing.T) {
 func TestReadRequestInSequence(t *testing.T) {
 	r := NewReader(strings.NewReader("*1\r\n$1\r\na\r\n*1\r\n$1\r\nb\r\n"))
 	for _, want := range []string{"a", "b"} {
-		got, err := r.ReadRequest()
+		got, err := r.ReadRequest(MaxLimits)
 		if err != nil {
 			t.Fatalf("ReadRequest() error = %v", err)
 		}
@@ -47,7 +47,7 @@ func TestReadRequestInSequence(t *testing.T) {
 			t.Errorf("ReadRequest() = %q, want [%q]", got, want)
 		}
 	}
-	if _, err := r.ReadRequest(); !errors.Is(err, io.EOF) {
+	if _, err := r.ReadRequest(MaxLimits); !errors.Is(err, io.EOF) {
 		t.Errorf("ReadRequest() after the last request: error = %v, want io.EOF", err)
 	}
 }
@@ -75,7 +75,7 @@ func TestReadRequestRejectsMalformedInput(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got, err := NewReader(strings.NewReader(tt.input)).ReadRequest(); !errors.Is(err, ErrProtocol) {
+			if got, err := NewReader(strings.NewReader(tt.input)).ReadRequest(MaxLimits); !errors.Is(err, ErrProtocol) {
 				t.Errorf("ReadRequest() = %q, %v, want ErrProtocol", got, err)
 			}
 		})
@@ -86,7 +86,7 @@ func TestReadRequestReportsInputThatEndsEarly(t *testing.T) {
 	complete := "*2\r\n$3\r\nGET\r\n$1\r\nk\r\n"
 	for length := 1; length < len(complete); length++ {
 		input := complete[:length]
-		if got, err := NewReader(strings.NewReader(input)).ReadRequest(); !errors.Is(err, io.ErrUnexpectedEOF) {
+		if got, err := NewReader(strings.NewReader(input)).ReadRequest(MaxLimits); !errors.Is(err, io.ErrUnexpectedEOF) {
 			t.Errorf("ReadRequest() of %q = %q, %v, want io.ErrUnexpectedEOF", input, got, err)
 		}
 	}
@@ -96,7 +96,7 @@ func TestReadRequestReturnsReadError(t *testing.T) {
 	errBroken := errors.New("broken connection")
 	for _, received := range []string{"", "*1\r\n", "*1\r\n$4\r\nPI", "*1\r\n$4\r\nPING\r"} {
 		input := io.MultiReader(strings.NewReader(received), iotest.ErrReader(errBroken))
-		if got, err := NewReader(input).ReadRequest(); !errors.Is(err, errBroken) {
+		if got, err := NewReader(input).ReadRequest(MaxLimits); !errors.Is(err, errBroken) {
 			t.Errorf("ReadRequest() after %q = %q, %v, want the read error", received, got, err)
 		}
 	}
@@ -106,7 +106,7 @@ func TestReadRequestAllocatesOnlyForReceivedData(t *testing.T) {
 	const announced = "*1048576\r\n$536870912\r\nshort"
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
-	_, err := NewReader(strings.NewReader(announced)).ReadRequest()
+	_, err := NewReader(strings.NewReader(announced)).ReadRequest(MaxLimits)
 	runtime.ReadMemStats(&after)
 	if !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Errorf("ReadRequest() error = %v, want io.ErrUnexpectedEOF", err)

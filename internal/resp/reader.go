@@ -14,10 +14,14 @@ import (
 // ErrProtocol reports that the input isn't a valid request.
 var ErrProtocol = errors.New("protocol error")
 
-const (
-	maxArguments   = 1024 * 1024
-	maxRequestSize = 512 << 20 // Total bytes in the arguments of one request.
-)
+// Limits are the largest request that a reader accepts.
+type Limits struct {
+	Arguments int // Including the command name.
+	Size      int // Total bytes in the arguments.
+}
+
+// MaxLimits are the limits for clients that the server trusts.
+var MaxLimits = Limits{Arguments: 1024 * 1024, Size: 512 << 20}
 
 // Reader reads requests from a client.
 type Reader struct {
@@ -31,29 +35,30 @@ func NewReader(r io.Reader) *Reader {
 }
 
 // ReadRequest returns the next request: a command name and its arguments. It
-// skips empty requests, so the result has at least one element. The error is
-// io.EOF if the input ends between requests, and wraps io.ErrUnexpectedEOF if it
-// ends inside one. Don't call ReadRequest again after an error, because it could
-// take the rest of a broken request for a new one.
-func (r *Reader) ReadRequest() ([]string, error) {
+// skips empty requests, so the result has at least one element. A request over
+// limits is a protocol error. The error is io.EOF if the input ends between
+// requests, and wraps io.ErrUnexpectedEOF if it ends inside one. Don't call
+// ReadRequest again after an error, because it could take the rest of a broken
+// request for a new one.
+func (r *Reader) ReadRequest(limits Limits) ([]string, error) {
 	for {
 		if _, err := r.buffered.Peek(1); err != nil {
 			return nil, err
 		}
-		count, err := r.readLength('*', maxArguments)
+		count, err := r.readLength('*', limits.Arguments)
 		if err != nil {
 			return nil, fmt.Errorf("read argument count: %w", err)
 		}
 		if count > 0 {
-			return r.readArguments(count)
+			return r.readArguments(count, limits.Size)
 		}
 	}
 }
 
-func (r *Reader) readArguments(count int) ([]string, error) {
+func (r *Reader) readArguments(count, maxSize int) ([]string, error) {
 	const initialCapacity = 16 // The client announces count, so don't trust it with memory.
 	arguments := make([]string, 0, min(count, initialCapacity))
-	remaining := maxRequestSize
+	remaining := maxSize
 	for range count {
 		size, err := r.readLength('$', remaining)
 		if err != nil {
@@ -86,8 +91,11 @@ func (r *Reader) readLength(marker byte, limit int) (int, error) {
 		return 0, fmt.Errorf("%w: line doesn't end with CRLF", ErrProtocol)
 	}
 	length, err := strconv.ParseUint(string(digits), 10, 64)
-	if err != nil || length > uint64(limit) {
+	if err != nil {
 		return 0, fmt.Errorf("%w: invalid length", ErrProtocol)
+	}
+	if length > uint64(limit) {
+		return 0, fmt.Errorf("%w: length is over the limit", ErrProtocol)
 	}
 	return int(length), nil
 }
