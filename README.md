@@ -168,8 +168,9 @@ To back up the data, stop the server and copy the data directory.
 *   Keys and values must fit in memory, and the server doesn't limit how much it
     uses.
 *   The number of clients can be at most 32 less than the number of files that a
-    process can open. To see that number, run `ulimit -Hn`. To raise it, you
-    usually need administrator rights.
+    process can open. To see that number, run `ulimit -Hn`. If the output is
+    `unlimited`, as on macOS by default, run `sysctl kern.maxfilesperproc` instead.
+    To raise the number, you usually need administrator rights.
 *   The server doesn't slow down or log attempts to guess the password, so use a
     long random one.
 *   The log has a line for each refused or broken connection. If untrusted clients
