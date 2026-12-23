@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"strings"
@@ -28,20 +29,26 @@ const unlimited = math.MaxInt
 
 // commands maps lowercase names to commands.
 var commands = map[string]command{
-	"dbsize": {0, 0, (*session).dbsize},
-	"decr":   {1, 1, (*session).decr},
-	"decrby": {2, 2, (*session).decrby},
-	"del":    {1, unlimited, (*session).del},
-	"echo":   {1, 1, (*session).echo},
-	"exists": {1, unlimited, (*session).exists},
-	"get":    {1, 1, (*session).get},
-	"incr":   {1, 1, (*session).incr},
-	"incrby": {2, 2, (*session).incrby},
-	"mget":   {1, unlimited, (*session).mget},
-	"mset":   {2, unlimited, (*session).mset},
-	"ping":   {0, 1, (*session).ping},
-	"quit":   {0, unlimited, (*session).quit},
-	"set":    {2, unlimited, (*session).set},
+	"dbsize":  {0, 0, (*session).dbsize},
+	"decr":    {1, 1, (*session).decr},
+	"decrby":  {2, 2, (*session).decrby},
+	"del":     {1, unlimited, (*session).del},
+	"echo":    {1, 1, (*session).echo},
+	"exists":  {1, unlimited, (*session).exists},
+	"expire":  {2, 2, (*session).expire},
+	"get":     {1, 1, (*session).get},
+	"incr":    {1, 1, (*session).incr},
+	"incrby":  {2, 2, (*session).incrby},
+	"mget":    {1, unlimited, (*session).mget},
+	"mset":    {2, unlimited, (*session).mset},
+	"persist": {1, 1, (*session).persist},
+	"pexpire": {2, 2, (*session).pexpire},
+	"ping":    {0, 1, (*session).ping},
+	"pttl":    {1, 1, (*session).pttl},
+	"quit":    {0, unlimited, (*session).quit},
+	"scan":    {1, unlimited, (*session).scan},
+	"set":     {2, unlimited, (*session).set},
+	"ttl":     {1, 1, (*session).ttl},
 }
 
 // run runs a request, which has a command name and arguments, and returns its reply.
@@ -57,10 +64,9 @@ func (s *session) run(request []string) resp.Value {
 	return command.run(s, arguments)
 }
 
-const (
-	replyOK     = resp.SimpleString("OK")
-	syntaxError = resp.Error("ERR syntax error")
-)
+const replyOK = resp.SimpleString("OK")
+
+var errSyntax = errors.New("syntax error")
 
 // failure returns the error reply for err.
 func failure(err error) resp.Value {
@@ -75,6 +81,10 @@ func wrongArgumentCount(name string) resp.Value {
 // sends something else than commands.
 func unknownCommand(name string, arguments []string) resp.Value {
 	const maxRepeated = 128 // Bytes of the name, and of the arguments together.
+	message := fmt.Sprintf("ERR unknown command '%s'", name[:min(len(name), maxRepeated)])
+	if len(arguments) == 0 {
+		return resp.Error(message)
+	}
 	var repeated strings.Builder
 	for _, argument := range arguments {
 		if repeated.Len() >= maxRepeated {
@@ -82,5 +92,5 @@ func unknownCommand(name string, arguments []string) resp.Value {
 		}
 		fmt.Fprintf(&repeated, "'%s' ", argument[:min(len(argument), maxRepeated-repeated.Len())])
 	}
-	return resp.Error(fmt.Sprintf("ERR unknown command '%s', with args beginning with: %s", name[:min(len(name), maxRepeated)], repeated.String()))
+	return resp.Error(message + ", with args beginning with: " + repeated.String())
 }

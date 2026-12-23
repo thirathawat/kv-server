@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 
 	"github.com/thirathawat/kv-server/internal/server"
@@ -67,5 +68,12 @@ func run(ctx context.Context, cfg config, logger *slog.Logger) error {
 		return err
 	}
 	logger.Info("accept clients", "address", listener.Addr().String())
-	return server.New(store.New(), logger).Serve(ctx, listener)
+
+	data := store.New()
+	ctx, cancel := context.WithCancel(ctx)
+	var background sync.WaitGroup
+	defer background.Wait()
+	defer cancel()
+	background.Go(func() { data.RemoveExpiredKeys(ctx) })
+	return server.New(data, logger).Serve(ctx, listener)
 }

@@ -15,7 +15,7 @@ func TestGetReturnsLatestValue(t *testing.T) {
 		t.Errorf(`Get("k") of an empty store = %q, true, want no value`, got)
 	}
 	for _, want := range []string{"first", "", "a\r\n\x00"} {
-		s.Set("k", want, SetOptions{})
+		mustSet(t, s, "k", want, SetOptions{})
 		if got, ok := s.Get("k"); !ok || got != want {
 			t.Errorf(`Get("k") = %q, %t, want %q, true`, got, ok, want)
 		}
@@ -40,11 +40,11 @@ func TestSetCondition(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			s := New()
 			if tt.exists {
-				s.Set("k", "old", SetOptions{})
+				mustSet(t, s, "k", "old", SetOptions{})
 			}
 			before, existed := s.Get("k")
-			if got := s.Set("k", "new", SetOptions{Condition: tt.condition}); got != tt.want {
-				t.Errorf("Set() = %t, want %t", got, tt.want)
+			if got, err := s.Set("k", "new", SetOptions{Condition: tt.condition}); got != tt.want || err != nil {
+				t.Errorf("Set() = %t, %v, want %t", got, err, tt.want)
 			}
 			wantValue, wantExists := "new", true
 			if !tt.want {
@@ -105,7 +105,7 @@ func TestIncrement(t *testing.T) {
 			s := New()
 			wantValue := strconv.FormatInt(tt.want, 10)
 			if tt.value != "" {
-				s.Set("k", tt.value, SetOptions{})
+				mustSet(t, s, "k", tt.value, SetOptions{})
 			}
 			if tt.wantErr != nil {
 				wantValue = tt.value

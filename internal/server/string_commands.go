@@ -28,33 +28,53 @@ func (s *session) mget(keys []string) resp.Value {
 }
 
 func (s *session) set(arguments []string) resp.Value {
-	options, ok := parseSetOptions(arguments[2:])
-	if !ok {
-		return syntaxError
+	options, err := parseSetOptions(arguments[2:])
+	if err != nil {
+		return ttlFailure("set", err)
 	}
-	if !s.store.Set(arguments[0], arguments[1], options) {
+	ok, err := s.store.Set(arguments[0], arguments[1], options)
+	if err != nil {
+		return ttlFailure("set", err)
+	}
+	if !ok {
 		return resp.Null{}
 	}
 	return replyOK
 }
 
-func parseSetOptions(arguments []string) (options store.SetOptions, ok bool) {
-	for _, argument := range arguments {
-		var condition store.Condition
-		switch strings.ToUpper(argument) {
-		case "NX":
-			condition = store.IfMissing
-		case "XX":
-			condition = store.IfPresent
+func parseSetOptions(arguments []string) (store.SetOptions, error) {
+	var options store.SetOptions
+	var ttl string
+	var unitMillis int64 // 0 until there's a TTL.
+	for i := 0; i < len(arguments); i++ {
+		hasNext := i+1 < len(arguments)
+		switch name := strings.ToUpper(arguments[i]); {
+		case name == "NX" && options.Condition != store.IfPresent:
+			options.Condition = store.IfMissing
+		case name == "XX" && options.Condition != store.IfMissing:
+			options.Condition = store.IfPresent
+		case name == "EX" && unitMillis != 1 && hasNext:
+			i++
+			ttl, unitMillis = arguments[i], millisPerSecond
+		case name == "PX" && unitMillis != millisPerSecond && hasNext:
+			i++
+			ttl, unitMillis = arguments[i], 1
 		default:
-			return store.SetOptions{}, false
+			return store.SetOptions{}, errSyntax
 		}
-		if options.Condition != store.Always && options.Condition != condition {
-			return store.SetOptions{}, false
-		}
-		options.Condition = condition
 	}
-	return options, true
+	if unitMillis == 0 {
+		return options, nil
+	}
+	ttlMillis, err := parseTTL(ttl, unitMillis)
+	if err != nil {
+		return store.SetOptions{}, err
+	}
+	if ttlMillis <= 0 {
+		return store.SetOptions{}, store.ErrInvalidTTL
+	}
+	options.TTLMillis = ttlMillis
+	return options, nil
 }
 
 func (s *session) mset(arguments []string) resp.Value {

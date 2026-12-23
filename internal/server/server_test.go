@@ -20,6 +20,12 @@ import (
 
 const testTimeout = 10 * time.Second
 
+// Error replies of more than one command.
+const (
+	notInteger  = "-ERR value is not an integer or out of range\r\n"
+	syntaxError = "-ERR syntax error\r\n"
+)
+
 // startServer serves an empty store until the test ends and returns its address.
 func startServer(t *testing.T) string {
 	t.Helper()
@@ -144,8 +150,6 @@ func checkExchanges(t *testing.T, client *testClient, exchanges []exchange) {
 }
 
 func TestStringCommands(t *testing.T) {
-	const notInteger = "-ERR value is not an integer or out of range\r\n"
-	const syntaxError = "-ERR syntax error\r\n"
 	checkExchanges(t, dial(t, startServer(t)), []exchange{
 		{[]string{"GET", "k"}, "$-1\r\n"},
 		{[]string{"SET", "k", "v"}, "+OK\r\n"},
@@ -173,6 +177,76 @@ func TestStringCommands(t *testing.T) {
 	})
 }
 
+func TestExpiryCommands(t *testing.T) {
+	checkExchanges(t, dial(t, startServer(t)), []exchange{
+		{[]string{"TTL", "k"}, ":-2\r\n"},
+		{[]string{"PTTL", "k"}, ":-2\r\n"},
+		{[]string{"EXPIRE", "k", "10"}, ":0\r\n"},
+		{[]string{"PERSIST", "k"}, ":0\r\n"},
+		{[]string{"SET", "k", "v"}, "+OK\r\n"},
+		{[]string{"TTL", "k"}, ":-1\r\n"},
+		{[]string{"PTTL", "k"}, ":-1\r\n"},
+		{[]string{"EXPIRE", "k", "100"}, ":1\r\n"},
+		{[]string{"TTL", "k"}, ":100\r\n"},
+		{[]string{"PEXPIRE", "k", "200000"}, ":1\r\n"},
+		{[]string{"TTL", "k"}, ":200\r\n"},
+		{[]string{"PERSIST", "k"}, ":1\r\n"},
+		{[]string{"TTL", "k"}, ":-1\r\n"},
+		{[]string{"SET", "k", "v", "ex", "300", "XX"}, "+OK\r\n"},
+		{[]string{"TTL", "k"}, ":300\r\n"},
+		{[]string{"SET", "k", "v", "PX", "400000"}, "+OK\r\n"},
+		{[]string{"TTL", "k"}, ":400\r\n"},
+		{[]string{"EXPIRE", "k", "0"}, ":1\r\n"},
+		{[]string{"EXISTS", "k"}, ":0\r\n"},
+		{[]string{"SET", "k", "v", "EX"}, syntaxError},
+		{[]string{"SET", "k", "v", "EX", "1", "PX", "1"}, syntaxError},
+		{[]string{"SET", "k", "v", "EX", "x"}, notInteger},
+		{[]string{"SET", "k", "v", "EX", "x", "NOSUCH"}, syntaxError},
+		{[]string{"SET", "k", "v", "PX"}, syntaxError},
+		{[]string{"SET", "k", "v", "PX", "1", "EX", "1"}, syntaxError},
+		{[]string{"SET", "k", "v", "XX", "NX"}, syntaxError},
+		{[]string{"SET", "k", "v", "EX", "100", "EX", "200"}, "+OK\r\n"},
+		{[]string{"TTL", "k"}, ":200\r\n"},
+		{[]string{"DEL", "k"}, ":1\r\n"},
+		{[]string{"SET", "k", "v", "EX", "0"}, "-ERR invalid expire time in 'set' command\r\n"},
+		{[]string{"SET", "k", "v", "PX", "-1"}, "-ERR invalid expire time in 'set' command\r\n"},
+		{[]string{"SET", "k", "v", "EX", "9223372036854775807"}, "-ERR invalid expire time in 'set' command\r\n"},
+		{[]string{"SET", "k", "v", "PX", "9223372036854775807"}, "-ERR invalid expire time in 'set' command\r\n"},
+		{[]string{"EXPIRE", "k", "x"}, notInteger},
+		{[]string{"EXPIRE", "k", "-9223372036854775808"}, "-ERR invalid expire time in 'expire' command\r\n"},
+		{[]string{"SET", "k", "v"}, "+OK\r\n"},
+		{[]string{"PEXPIRE", "k", "9223372036854775807"}, "-ERR invalid expire time in 'pexpire' command\r\n"},
+		{[]string{"GET", "k"}, "$1\r\nv\r\n"},
+	})
+}
+
+func TestTTLRoundsToNearestSecond(t *testing.T) {
+	for millis, want := range map[int64]int64{1: 0, 499: 0, 500: 1, 1499: 1, 1500: 2, store.NoExpiry: -1} {
+		if got := roundToSeconds(millis); got != want {
+			t.Errorf("roundToSeconds(%d) = %d, want %d", millis, got, want)
+		}
+	}
+}
+
+func TestScanCommand(t *testing.T) {
+	const invalidCursor = "-ERR invalid cursor\r\n"
+	checkExchanges(t, dial(t, startServer(t)), []exchange{
+		{[]string{"SCAN", "0"}, "*2\r\n$1\r\n0\r\n*0\r\n"},
+		{[]string{"MSET", "a1", "", "a2", "", "b1", ""}, "+OK\r\n"},
+		{[]string{"SCAN", "0", "COUNT", "2"}, "*2\r\n$1\r\n1\r\n*2\r\n$2\r\nb1\r\n$2\r\na2\r\n"},
+		{[]string{"SCAN", "1", "COUNT", "2"}, "*2\r\n$1\r\n0\r\n*1\r\n$2\r\na1\r\n"},
+		{[]string{"SCAN", "0", "match", "b*", "count", "100"}, "*2\r\n$1\r\n0\r\n*1\r\n$2\r\nb1\r\n"},
+		{[]string{"SCAN", "x"}, invalidCursor},
+		{[]string{"SCAN", "-1"}, invalidCursor},
+		{[]string{"SCAN", "x", "COUNT"}, invalidCursor},
+		{[]string{"SCAN", "0", "COUNT", "x", "MATCH"}, notInteger},
+		{[]string{"SCAN", "0", "COUNT", "0"}, syntaxError},
+		{[]string{"SCAN", "0", "COUNT", "x"}, notInteger},
+		{[]string{"SCAN", "0", "COUNT"}, syntaxError},
+		{[]string{"SCAN", "0", "TYPE", "string"}, syntaxError},
+	})
+}
+
 func TestConnectionCommands(t *testing.T) {
 	checkExchanges(t, dial(t, startServer(t)), []exchange{
 		{[]string{"PING"}, "+PONG\r\n"},
@@ -180,6 +254,7 @@ func TestConnectionCommands(t *testing.T) {
 		{[]string{"PING", "a", "b"}, "-ERR wrong number of arguments for 'ping' command\r\n"},
 		{[]string{"ECHO", "hi"}, "$2\r\nhi\r\n"},
 		{[]string{"GET"}, "-ERR wrong number of arguments for 'get' command\r\n"},
+		{[]string{"NoSuch"}, "-ERR unknown command 'NoSuch'\r\n"},
 		{[]string{"NoSuch", "a", "b"}, "-ERR unknown command 'NoSuch', with args beginning with: 'a' 'b' \r\n"},
 		{[]string{"NOSUCH", strings.Repeat("x", 500), "b"}, "-ERR unknown command 'NOSUCH', with args beginning with: '" + strings.Repeat("x", 128) + "' \r\n"},
 	})
@@ -290,54 +365,16 @@ func TestServeStopsWithClientThatDoesNotRead(t *testing.T) {
 	}
 }
 
-// manualContext is a context whose cancellation reaches its dependents only when
-// the test calls them.
-type manualContext struct {
-	context.Context
-	done       chan struct{}
-	dependents chan func()
-}
+// unpropagatedContext is canceled, but hasn't told its dependents yet.
+type unpropagatedContext struct{ context.Context }
 
-func (c *manualContext) Done() <-chan struct{} { return c.done }
-
-func (c *manualContext) Err() error {
-	select {
-	case <-c.done:
-		return context.Canceled
-	default:
-		return nil
-	}
-}
-
-func (c *manualContext) AfterFunc(f func()) (stop func() bool) {
-	c.dependents <- f
-	return func() bool { return true }
-}
-
-// signalingListener closes accepting when Accept is first called.
-type signalingListener struct {
-	net.Listener
-	accepting chan struct{}
-	once      sync.Once
-}
-
-func (l *signalingListener) Accept() (net.Conn, error) {
-	l.once.Do(func() { close(l.accepting) })
-	return l.Listener.Accept()
-}
+func (unpropagatedContext) Err() error { return context.Canceled }
 
 func TestServeStopsNormallyWhenListenerClosesFirst(t *testing.T) {
-	ctx := &manualContext{Context: context.Background(), done: make(chan struct{}), dependents: make(chan func(), 10)}
-	listener := &signalingListener{Listener: listen(t), accepting: make(chan struct{})}
-	served := make(chan error, 1)
-	go func() {
-		served <- New(store.New(), slog.New(slog.DiscardHandler)).Serve(ctx, listener)
-	}()
-	<-listener.accepting
-	close(ctx.done)
-	closeListener := <-ctx.dependents
-	closeListener()
-	if err := <-served; err != nil {
+	listener := listen(t)
+	listener.Close()
+	ctx := unpropagatedContext{context.Background()}
+	if err := New(store.New(), slog.New(slog.DiscardHandler)).Serve(ctx, listener); err != nil {
 		t.Errorf("Serve() error = %v, want nil after the context is canceled", err)
 	}
 }

@@ -111,6 +111,22 @@ func TestServerStopsOnSignal(t *testing.T) {
 	}
 }
 
+func TestServerRemovesUnusedExpiredKeys(t *testing.T) {
+	t.Parallel()
+	p := startProcess(t)
+	if got := p.do(t, "*5\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n$2\r\nPX\r\n$1\r\n1\r\n"); got != "+OK\r\n" {
+		t.Fatalf("SET = %q, want +OK", got)
+	}
+	size := ""
+	for deadline := time.Now().Add(testTimeout); size != ":0\r\n" && time.Now().Before(deadline); {
+		time.Sleep(10 * time.Millisecond)
+		size = p.do(t, "*1\r\n$6\r\nDBSIZE\r\n") // Counts expired keys that the server still holds.
+	}
+	if size != ":0\r\n" {
+		t.Errorf("DBSIZE after the only key expired = %q, want :0", size)
+	}
+}
+
 func TestInvalidArguments(t *testing.T) {
 	t.Parallel()
 	for _, arguments := range [][]string{{"-nosuch"}, {"extra"}} {
