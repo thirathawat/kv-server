@@ -2,6 +2,8 @@
 package journal
 
 import (
+	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -9,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 )
@@ -42,18 +45,33 @@ func (p *SyncPolicy) UnmarshalText(text []byte) error {
 	return fmt.Errorf("must be one of %s", strings.Join(syncPolicyNames, ", "))
 }
 
-const (
-	fileName = "journal"
-	lockName = "lock"
-)
+// lockName is the name of a file that is locked while the journal is open.
+const lockName = "lock"
 
-// Journal is an open journal. Don't call Append and Close at the same time as
-// each other or themselves. Sync can run at the same time as Append.
+// Journal is an open journal. Don't call its methods at the same time, except that
+// Sync can run at the same time as any method but Close, and Append at the same time
+// as SaveSnapshot.
+//
+// The changes are in numbered journal files. A snapshot with the same number as a
+// journal file replaces all changes before that file.
 type Journal struct {
-	file     *os.File
-	lock     *os.File
+	dir      string
 	policy   SyncPolicy
+	lock     *os.File
 	unsynced atomic.Bool
+
+	// mu keeps Rotate from replacing file while Sync flushes it.
+	mu   sync.Mutex
+	file *os.File
+	// sequence is the number of file.
+	sequence int
+	// syncFailure is the error of the first failed flush. A later flush can succeed
+	// although the changes are lost.
+	syncFailure error
+
+	// size is the number of bytes in the journal files since the last snapshot.
+	size         int64
+	snapshotSize int64
 }
 
 // Open opens the journal in dir and passes its changes to apply in order. It
@@ -71,13 +89,103 @@ func Open(dir string, policy SyncPolicy, logger *slog.Logger, apply func(Change)
 	if err != nil {
 		return nil, err
 	}
-	file, err := openFile(filepath.Join(dir, fileName), logger, apply)
-	if err != nil {
+	j := &Journal{dir: dir, policy: policy, lock: lock}
+	if err := j.load(logger, apply); err != nil {
 		return nil, errors.Join(err, lock.Close())
 	}
-	j := &Journal{file: file, lock: lock, policy: policy}
 	j.unsynced.Store(true)
 	return j, nil
+}
+
+// Append saves a batch of changes. After a crash, the journal has either all or
+// none of them. After an error, it's unknown whether the batch was saved, so don't
+// append to the journal again.
+func (j *Journal) Append(batch []Change) error {
+	record := encodeBatch(batch)
+	if _, err := j.file.Write(record); err != nil {
+		return err
+	}
+	j.size += int64(len(record))
+	if j.policy == Always {
+		return j.file.Sync()
+	}
+	j.unsynced.Store(true)
+	return nil
+}
+
+// Sync flushes changes that might be only in memory to disk. After an error, changes
+// might be lost, so every later Sync, Rotate, and Close returns it too.
+func (j *Journal) Sync() error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.syncFile()
+}
+
+func (j *Journal) syncFile() error {
+	if j.syncFailure == nil && j.unsynced.Swap(false) {
+		j.syncFailure = j.file.Sync()
+	}
+	return j.syncFailure
+}
+
+// Close flushes the appended changes to disk and closes the journal.
+func (j *Journal) Close() error {
+	return errors.Join(j.Sync(), j.file.Close(), j.lock.Close())
+}
+
+// minCompactionSize is the size of changes, in bytes, that takes little enough disk
+// space and time to load that a snapshot isn't worthwhile.
+const minCompactionSize = 64 << 20
+
+// NeedsCompaction reports whether the changes since the last snapshot take up more
+// space than a new snapshot probably would. To compact the journal, call Rotate and
+// then SaveSnapshot.
+func (j *Journal) NeedsCompaction() bool {
+	return j.size >= max(minCompactionSize, j.snapshotSize)
+}
+
+// Rotate continues the journal in a new file. The caller must then save the state
+// at this point with SaveSnapshot. After an error, don't use the journal again.
+func (j *Journal) Rotate() error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	// Only the last file can end early after a crash, so flush this one first.
+	if err := errors.Join(j.syncFile(), j.file.Close()); err != nil {
+		return err
+	}
+	j.size = 0
+	return j.startFile(j.sequence + 1)
+}
+
+// SaveSnapshot saves changes that create the state at the last call of Rotate, and
+// removes the files that they replace. If ctx is canceled, it returns the error of
+// ctx, and the journal still has the earlier changes. Don't call Rotate meanwhile.
+func (j *Journal) SaveSnapshot(ctx context.Context, state []Change) error {
+	path := filepath.Join(j.dir, snapshotName(j.sequence))
+	err := createFile(path, func(w *bufio.Writer) error {
+		for _, change := range state {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if _, err := w.Write(encodeBatch([]Change{change})); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	j.snapshotSize = info.Size()
+	found, err := findFiles(j.dir)
+	if err != nil {
+		return err
+	}
+	return removeFiles(j.dir, found.obsolete)
 }
 
 func createDirectory(dir string) error {
@@ -108,79 +216,68 @@ func lockDirectory(dir string) (*os.File, error) {
 	return lock, nil
 }
 
-// openFile opens the journal file at path, applies its changes, and leaves it
-// ready for more.
-func openFile(path string, logger *slog.Logger, apply func(Change) error) (*os.File, error) {
-	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
-		if err := createFile(path); err != nil {
-			return nil, err
+// load applies the saved changes and opens the last journal file for more.
+func (j *Journal) load(logger *slog.Logger, apply func(Change) error) error {
+	found, err := findFiles(j.dir)
+	if err != nil {
+		return err
+	}
+	if found.snapshot != 0 {
+		size, err := readFile(filepath.Join(j.dir, snapshotName(found.snapshot)), apply)
+		if err != nil {
+			return err
 		}
+		j.snapshotSize = size
 	}
-	file, err := os.OpenFile(path, os.O_RDWR|os.O_APPEND, 0)
-	if err != nil {
-		return nil, err
+	last := len(found.journals) - 1
+	for i, sequence := range found.journals {
+		path := filepath.Join(j.dir, journalName(sequence))
+		size, err := readFile(path, apply)
+		if errors.Is(err, errIncomplete) && i == last {
+			logger.Warn("cut off the incomplete last batch of the journal", "file", path, "offset", size)
+			err = truncateFile(path, size)
+		}
+		if err != nil {
+			return err
+		}
+		j.size += size
 	}
-	if err := replay(file, logger, apply); err != nil {
-		return nil, errors.Join(fmt.Errorf("read %s: %w", path, err), file.Close())
+	if err := removeFiles(j.dir, found.obsolete); err != nil {
+		return err
 	}
-	return file, nil
+	if len(found.journals) == 0 {
+		return j.startFile(1)
+	}
+	return j.openFile(found.journals[last])
 }
 
-// createFile creates a journal file without changes. After a crash, the file is
-// either complete or doesn't exist.
-func createFile(path string) error {
-	temporary := path + ".tmp"
-	file, err := os.OpenFile(temporary, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+// readFile applies the changes in a file and returns the size of its complete
+// batches together with the file header.
+func readFile(path string, apply func(Change) error) (size int64, err error) {
+	file, err := os.Open(path)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	_, err = io.WriteString(file, fileHeader)
-	if err == nil {
-		err = file.Sync()
-	}
-	if err := errors.Join(err, file.Close()); err != nil {
-		return err
-	}
-	if err := os.Rename(temporary, path); err != nil {
-		return err
-	}
-	return syncDirectory(filepath.Dir(path))
-}
-
-// syncDirectory makes created and renamed files in dir survive a power loss.
-func syncDirectory(dir string) error {
-	directory, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	return errors.Join(directory.Sync(), directory.Close())
-}
-
-// replay applies the changes in file and cuts off an incomplete batch at its end.
-func replay(file *os.File, logger *slog.Logger, apply func(Change) error) error {
+	defer func() { err = errors.Join(err, file.Close()) }()
 	info, err := file.Stat()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	records, err := newRecordReader(file, info.Size())
 	if err != nil {
-		return err
+		return 0, fmt.Errorf("read %s: %w", path, err)
 	}
 	for {
 		start := records.offset
 		payload, err := records.next()
 		if errors.Is(err, io.EOF) {
-			return nil
+			return start, nil
 		}
-		if errors.Is(err, errIncomplete) {
-			logger.Warn("cut off the incomplete last batch of the journal", "file", file.Name(), "offset", start, "bytes", info.Size()-start)
-			return errors.Join(file.Truncate(start), file.Sync())
+		if err == nil {
+			err = applyBatch(payload, apply)
 		}
 		if err != nil {
-			return fmt.Errorf("batch at byte %d: %w", start, err)
-		}
-		if err := applyBatch(payload, apply); err != nil {
-			return fmt.Errorf("batch at byte %d: %w", start, err)
+			return start, fmt.Errorf("read %s: batch at byte %d: %w", path, start, err)
 		}
 	}
 }
@@ -199,34 +296,20 @@ func applyBatch(payload []byte, apply func(Change) error) error {
 	return nil
 }
 
-// Append saves a batch of changes. After a crash, the journal has either all or
-// none of them. After an error, it's unknown whether the batch was saved, so don't
-// append to the journal again.
-func (j *Journal) Append(batch []Change) error {
-	var payload []byte
-	for _, change := range batch {
-		payload = change.appendTo(payload)
-	}
-	if _, err := j.file.Write(appendRecord(nil, payload)); err != nil {
+// startFile creates an empty journal file and makes it the file for new changes.
+func (j *Journal) startFile(sequence int) error {
+	path := filepath.Join(j.dir, journalName(sequence))
+	if err := createFile(path, func(*bufio.Writer) error { return nil }); err != nil {
 		return err
 	}
-	if j.policy == Always {
-		return j.file.Sync()
+	return j.openFile(sequence)
+}
+
+func (j *Journal) openFile(sequence int) error {
+	file, err := os.OpenFile(filepath.Join(j.dir, journalName(sequence)), os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		return err
 	}
-	j.unsynced.Store(true)
+	j.file, j.sequence = file, sequence
 	return nil
-}
-
-// Sync flushes changes that might be only in memory to disk. After an error, changes
-// might be lost, even if a later Sync succeeds.
-func (j *Journal) Sync() error {
-	if !j.unsynced.Swap(false) {
-		return nil
-	}
-	return j.file.Sync()
-}
-
-// Close flushes the appended changes to disk and closes the journal.
-func (j *Journal) Close() error {
-	return errors.Join(j.Sync(), j.file.Close(), j.lock.Close())
 }

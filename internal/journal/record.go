@@ -95,6 +95,14 @@ const (
 
 var checksumTable = crc32.MakeTable(crc32.Castagnoli)
 
+func encodeBatch(batch []Change) []byte {
+	var payload []byte
+	for _, change := range batch {
+		payload = change.appendTo(payload)
+	}
+	return appendRecord(nil, payload)
+}
+
 func appendRecord(b, payload []byte) []byte {
 	start := len(b)
 	b = binary.LittleEndian.AppendUint32(b, uint32(len(payload)))

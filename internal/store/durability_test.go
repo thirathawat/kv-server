@@ -134,7 +134,7 @@ func TestJournalFormat(t *testing.T) {
 		t.Fatal(err)
 	}
 	closeStore(t, s)
-	path := filepath.Join(dir, "journal")
+	path := filepath.Join(dir, "journal-1")
 	if got, err := os.ReadFile(path); err != nil || string(got) != want {
 		t.Errorf("journal = %+q, %v, want %+q", got, err, want)
 	}

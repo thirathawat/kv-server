@@ -11,6 +11,8 @@ import (
 	"testing"
 )
 
+const firstJournal = "journal-1"
+
 var testBatches = [][]Change{
 	{{Kind: Set, Key: "k", Value: "v", ExpiresAt: 1_800_000_000_000}},
 	{{Kind: Set, Key: "", Value: "\x00\r\n", ExpiresAt: 1}, {Kind: Set, Key: "a", Value: ""}},
@@ -61,14 +63,14 @@ func writeJournal(t *testing.T, batches [][]Change) (content []byte, sizes []int
 	j, _ := mustOpen(t, dir)
 	for _, batch := range batches {
 		mustAppend(t, j, batch)
-		info, err := os.Stat(filepath.Join(dir, fileName))
+		info, err := os.Stat(filepath.Join(dir, firstJournal))
 		if err != nil {
 			t.Fatal(err)
 		}
 		sizes = append(sizes, int(info.Size()))
 	}
 	mustClose(t, j)
-	content, err := os.ReadFile(filepath.Join(dir, fileName))
+	content, err := os.ReadFile(filepath.Join(dir, firstJournal))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,7 +81,7 @@ func writeJournal(t *testing.T, batches [][]Change) (content []byte, sizes []int
 func dirWith(t *testing.T, content []byte) string {
 	t.Helper()
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, fileName), content, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, firstJournal), content, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return dir
@@ -150,7 +152,7 @@ func TestOpenRefusesDamagedJournal(t *testing.T) {
 		if _, changes, err := openAndRead(dir); err == nil {
 			t.Errorf("Open() with damaged byte %d returned %+v, want an error", i, changes)
 		}
-		after, err := os.ReadFile(filepath.Join(dir, fileName))
+		after, err := os.ReadFile(filepath.Join(dir, firstJournal))
 		if err != nil {
 			t.Fatal(err)
 		}
