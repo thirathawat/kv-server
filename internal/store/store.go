@@ -228,7 +228,12 @@ func (s *Store) Increment(key string, delta int64) (int64, error) {
 		return 0, ErrOverflow
 	}
 	number += delta
-	if err := s.commit(journal.Change{Kind: journal.Set, Key: key, Value: strconv.FormatInt(number, 10), ExpiresAt: expiresAt}); err != nil {
+	if err := s.commit(journal.Change{
+		Kind:      journal.Set,
+		Key:       key,
+		Value:     strconv.FormatInt(number, 10),
+		ExpiresAt: expiresAt,
+	}); err != nil {
 		return 0, err
 	}
 	return number, nil
